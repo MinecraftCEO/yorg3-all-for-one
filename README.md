@@ -33,7 +33,7 @@ disabled while it is active. Saves are stored locally only.
 
 ## Userscript (Tampermonkey)
 
-Browser version: https://greasyfork.org/de/scripts/607318-yorg-io-3-custom-map-map-builder-mod
+Browser version: [https://greasyfork.org/de/scripts/607318-yorg-io-3-custom-map-map-builder-mod](https://greasyfork.org/de/scripts/608060-yorg-io-3-all-for-one)
 
 ## Files
 
