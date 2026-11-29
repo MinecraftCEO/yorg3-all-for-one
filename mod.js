@@ -1140,6 +1140,9 @@ function Yorg3GalleryMod(api) {
                 // (= 20 % HP per second in daylight). Waves on custom maps spawn at the map
                 // border (fog can be disabled), so the 30 s night is often too short.
                 installDayBurnScale(root);
+                // Radius safety must be active BEFORE the first building click
+                // (a huge transporter radius makes the tooltip build a giant canvas).
+                try { if (isCustomMapRoot(root)) installRadiusCanvasClamp(root); } catch (radErr) {}
 
                 if (root.signals && root.signals.modUpdateTick) {
                     root.signals.modUpdateTick.add(function () {
@@ -1186,6 +1189,9 @@ function Yorg3GalleryMod(api) {
                         // INFINITE ROADS: custom map + fog ON -> connect everything
                         try {
                             root.__modRoadTick = (root.__modRoadTick || 0) + 1;
+                            if (isCustomMapRoot(root) && !root.__modRadiusClampReady) {
+                                root.__modRadiusClampReady = installRadiusCanvasClamp(root);
+                            }
                             if (root.__modRoadTick % 20 === 0) {
                                 if (isInfiniteRoadsActive(root)) applyInfiniteRoads(root);
                                 else revertInfiniteRoads(root);
@@ -1325,7 +1331,8 @@ function Yorg3GalleryMod(api) {
         // (FogVision of the player base is NOT touched: it is configured from
         // j.b.transporterVisionRadiusTilesBaseValue, not from this component.)
         // =====================================================================
-        const INFINITE_ROADS_RADIUS = 100000;
+        // NOTE: the old value was 100000, which froze the game on every building
+        // click (see RADIUS SAFETY below) -> radius is computed per map now.
         let transporterComponentClass = null;
 
         function getTransporterComponentClass() {
@@ -1343,6 +1350,69 @@ function Yorg3GalleryMod(api) {
             return isCustomMapRoot(rootRef) && !isFogDisabledForRoot(rootRef);
         }
 
+        // ---------------------------------------------------------------------
+        // RADIUS SAFETY (bundle.js prove!):
+        // Selecting a building draws a circle with exactly transportRadiusTiles:
+        //   BuildingTooltip.draw -> this.root.map.getEdgyRadiusCanvas(r)
+        // getEdgyRadiusCanvas allocates a canvas of 96 * (0.5 + r) pixels and fills
+        // (2*floor(r)+1)^2 tiles. A radius of 100000 therefore created a 9.6 million
+        // pixel wide canvas plus 4e10 loop steps -> the browser tab froze forever
+        // as soon as the player clicked a building on a custom map.
+        // Two guards: the radius itself is limited to the map diagonal (more is never
+        // needed to reach every building) and the circle drawing is clamped to the
+        // game's own maximum (transporterRadiusTilesMaxValue = 5.1632).
+        // ---------------------------------------------------------------------
+        const INFINITE_ROADS_RADIUS_FALLBACK = 220;
+
+        function getInfiniteRoadsRadius(rootRef) {
+            try {
+                const layout = rootRef && rootRef.mapLayout;
+                const w = (layout && typeof layout.getNumTilesX === "function") ? Number(layout.getNumTilesX()) : 150;
+                const h = (layout && typeof layout.getNumTilesY === "function") ? Number(layout.getNumTilesY()) : 150;
+                if (isFinite(w) && isFinite(h) && w > 0 && h > 0) {
+                    return Math.ceil(Math.hypot(w, h)) + 2;
+                }
+            } catch (e) {}
+            return INFINITE_ROADS_RADIUS_FALLBACK;
+        }
+
+        function getMaxTransporterRadius() {
+            try {
+                const cfg = api && api.gameConfig;
+                const data = cfg && (cfg.data || cfg);
+                if (data && isFinite(data.transporterRadiusTilesMaxValue) && data.transporterRadiusTilesMaxValue > 0) {
+                    return Number(data.transporterRadiusTilesMaxValue);
+                }
+            } catch (e) {}
+            return 5.1632;
+        }
+
+        function installRadiusCanvasClamp(rootRef) {
+            try {
+                const map = rootRef && rootRef.map;
+                if (!map || typeof map.getEdgyRadiusCanvas !== "function") return false;
+                if (map.__modRadiusCanvasClamped) return true;
+                const origCanvas = map.getEdgyRadiusCanvas;
+                const maxRadius = getMaxTransporterRadius();
+                map.getEdgyRadiusCanvas = function (radius) {
+                    let safe = radius;
+                    try {
+                        const r = Number(radius);
+                        if (!isFinite(r) || r > maxRadius) safe = maxRadius;
+                    } catch (e) {
+                        safe = maxRadius;
+                    }
+                    return origCanvas.call(this, safe);
+                };
+                map.__modRadiusCanvasClamped = true;
+                console.log("[InfiniteRoads] radius circle clamped to", maxRadius, "tiles (prevents freeze)");
+                return true;
+            } catch (e) {
+                console.warn("[InfiniteRoads] radius clamp failed:", e);
+                return false;
+            }
+        }
+
         function needsInfiniteRoad(ent, rootRef) {
             try {
                 if (!ent || ent.destroyed || ent.queuedForDestroy || !ent.components) return false;
@@ -1358,6 +1428,8 @@ function Yorg3GalleryMod(api) {
         function applyInfiniteRoads(rootRef) {
             try {
                 if (!rootRef || !isInfiniteRoadsActive(rootRef)) return false;
+                installRadiusCanvasClamp(rootRef);
+                const radius = getInfiniteRoadsRadius(rootRef);
                 const mgr = rootRef.entityMgr;
                 const TransporterComp = getTransporterComponentClass();
                 if (!mgr || !TransporterComp) return false;
@@ -1371,14 +1443,16 @@ function Yorg3GalleryMod(api) {
                     if (!needsInfiniteRoad(ent, rootRef)) continue;
                     const existing = ent.components.Transporter;
                     if (existing) {
-                        if (existing.transportRadiusTiles !== INFINITE_ROADS_RADIUS) {
-                            existing.transportRadiusTiles = INFINITE_ROADS_RADIUS;
+                        if (existing.transportRadiusTiles !== radius) {
+                            existing.transportRadiusTiles = radius;
+                            existing.__modInfiniteRoad = true;
                             changed++;
                         }
                         continue;
                     }
                     try {
-                        const comp = new TransporterComp({ transportRadiusTiles: INFINITE_ROADS_RADIUS });
+                        const comp = new TransporterComp({ transportRadiusTiles: radius });
+                        comp.__modInfiniteRoad = true;
                         if (typeof mgr.attachDynamicComponent === "function") mgr.attachDynamicComponent(ent, comp);
                         else ent.addComponent(comp);
                         changed++;
@@ -1415,8 +1489,10 @@ function Yorg3GalleryMod(api) {
                 for (let i = 0; i < list.length; i++) {
                     const ent = list[i];
                     if (!ent || !ent.components || !ent.components.Transporter) continue;
-                    if (ent.components.Transporter.transportRadiusTiles !== INFINITE_ROADS_RADIUS) continue;
-                    ent.components.Transporter.transportRadiusTiles = baseRadius;
+                    const tr = ent.components.Transporter;
+                    if (!tr.__modInfiniteRoad) continue;
+                    tr.__modInfiniteRoad = false;
+                    tr.transportRadiusTiles = baseRadius;
                     changed++;
                 }
                 if (changed > 0) {
